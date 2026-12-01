@@ -190,6 +190,7 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
   // flight opens checked rather than being removed by a stale selection.
   const [flipped, setFlipped] = useState<ReadonlySet<string>>(new Set())
   const [candidateQuery, setCandidateQuery] = useState('')
+  const [refreshMetadata, setRefreshMetadata] = useState(false)
   const failures = modelRowFailures(models)
   // A row whose reasoning levels the adapter refuses explains itself in its own
   // control, so a refused save only has to unfold it.
@@ -259,6 +260,7 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
     setCandidates(undefined)
     setFlipped(new Set())
     setCandidateQuery('')
+    setRefreshMetadata(false)
   }
 
   // The picker opens on the current list so a few models can be added or
@@ -292,7 +294,14 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
   const emptiesList = models.length > 0 && keptRows.length === 0 && addedRows.length === 0
 
   const adoptPicked = (): void => {
-    onChange([...keptRows, ...addedRows])
+    const byId = new Map(activeCandidates.map(candidate => [candidate.id, candidate]))
+    const refreshed = refreshMetadata ? keptRows.map((row) => {
+      const candidate = byId.get(textOf(row, 'id'))
+      if (candidate === undefined || !isPicked(candidate.id)) return row
+      const { id: _id, name, ...metadata } = adopt(candidate)
+      return { ...row, ...metadata, ...candidate.nameIsFallback === true || name === undefined ? {} : { name } }
+    }) : keptRows
+    onChange([...refreshed, ...addedRows])
     rowState.forget(removedRows)
     closePicker()
   }
@@ -440,6 +449,10 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
           </>
         )}
       >
+        <label className={styles['refreshMetadata']}>
+          <input type="checkbox" checked={refreshMetadata} onChange={(event) => { setRefreshMetadata(event.target.checked) }} />
+          <span>{t('fetchRefreshMetadata')}</span>
+        </label>
         <div className={styles['candidateToolbar']}>
           <input
             className={`${styles['input']} ${styles['candidateSearch']}`}

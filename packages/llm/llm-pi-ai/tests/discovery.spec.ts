@@ -7,6 +7,7 @@ import LlmRuntime, { userAgent } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all'
 import { discoverModels } from '../src/discovery.ts'
+import { resolveProfiles } from '../src/config.ts'
 
 const servers: Server[] = []
 /** Credential variables a test set, cleared so the next one starts unset. */
@@ -135,8 +136,8 @@ describe('draft-provider model discovery', () => {
       { id: 'acme-large', name: 'Acme Large', contextWindow: 65_536, maxTokens: 4096 },
       { id: 'acme-camel', name: 'Acme Camel', contextWindow: 131_072, maxTokens: 8192 },
       { id: 'acme-mixed', name: 'Acme Mixed', contextWindow: 32_768, maxTokens: 2048 },
-      { id: 'acme-legacy', name: 'acme-legacy', maxTokens: 1024 },
-      { id: 'acme-small', name: 'acme-small' },
+      { id: 'acme-legacy', name: 'acme-legacy', nameIsFallback: true, maxTokens: 1024 },
+      { id: 'acme-small', name: 'acme-small', nameIsFallback: true },
     ])
     expect(server.paths).toEqual(['/v1/models'])
     expect(server.headers[0]?.authorization).toBe('Bearer probe-key')
@@ -168,7 +169,7 @@ describe('draft-provider model discovery', () => {
         contextWindow: 1_048_576,
         maxTokens: 384_000,
       },
-      { id: 'bare-route', name: 'bare-route' },
+      { id: 'bare-route', name: 'bare-route', nameIsFallback: true },
       { id: 'nested-id', name: 'Nested fallback' },
     ])
   })
@@ -249,7 +250,7 @@ describe('draft-provider model discovery', () => {
 
     expect(models).toEqual([
       { id: 'gemini-pro', name: 'Gemini Pro', contextWindow: 1_048_576, maxTokens: 65_536 },
-      { id: 'gateway-alias', name: 'gateway-alias' },
+      { id: 'gateway-alias', name: 'gateway-alias', nameIsFallback: true },
     ])
     expect(server.paths).toEqual(['/v1beta/models?pageSize=1000'])
     expect(server.headers[0]?.['x-goog-api-key']).toBe('gemini-key')
@@ -276,7 +277,7 @@ describe('draft-provider model discovery', () => {
     const ctx = await harness()
 
     await expect(ctx.llm.discoverModels('llm-pi-ai', { baseURL: server.url }))
-      .resolves.toEqual([{ id: 'standard', name: 'standard' }])
+      .resolves.toEqual([{ id: 'standard', name: 'standard', nameIsFallback: true }])
   })
 
   it('keeps a deployment path instead of resolving it away', async () => {
@@ -371,7 +372,7 @@ describe('draft-provider model discovery', () => {
     const ctx = await harness()
 
     expect(await ctx.llm.discoverModels('llm-pi-ai', { baseURL: server.url }))
-      .toEqual([{ id: 'good', name: 'good' }, { id: 'zero-capacity', name: 'zero-capacity' }])
+      .toEqual([{ id: 'good', name: 'good', nameIsFallback: true }, { id: 'zero-capacity', name: 'zero-capacity', nameIsFallback: true }])
   })
 
   it('points at the credential for a rejected one, and only then', async () => {
@@ -571,9 +572,9 @@ const RECORDED_LISTINGS = [
     file: 'deepseek-2026-09-02.json',
     api: 'openai-completions',
     models: [
-      { id: 'deepseek-v4-flash', name: 'deepseek-v4-flash' },
-      { id: 'deepseek-v4-pro', name: 'deepseek-v4-pro' },
-      { id: 'deepseek-v4-flash-vision-exp', name: 'deepseek-v4-flash-vision-exp' },
+      { id: 'deepseek-v4-flash', name: 'deepseek-v4-flash', nameIsFallback: true },
+      { id: 'deepseek-v4-pro', name: 'deepseek-v4-pro', nameIsFallback: true },
+      { id: 'deepseek-v4-flash-vision-exp', name: 'deepseek-v4-flash-vision-exp', nameIsFallback: true },
     ],
   },
   {
@@ -593,5 +594,186 @@ describe('recorded provider listings', () => {
     const ctx = await harness()
 
     await expect(ctx.llm.discoverModels('llm-pi-ai', { baseURL: server.url, api })).resolves.toEqual(models)
+  })
+})
+
+describe('LiteLLM metadata discovery', () => {
+  it('rejects LiteLLM profiles without an endpoint or compatible protocol', () => {
+    expect(() => resolveProfiles({ gateway: { modelDiscovery: 'litellm', api: 'openai-completions' } })).toThrow(/requires baseURL/)
+    expect(() => resolveProfiles({ gateway: { modelDiscovery: 'litellm', baseURL: 'https://gateway.example', api: 'anthropic-messages' } }))
+      .toThrow(/OpenAI-compatible/)
+  })
+
+  it('uses the endpoint even when the route has an installed catalog', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', (url: string) => {
+      calls.push(url)
+      return Promise.resolve(new Response(JSON.stringify(calls.length === 1
+        ? { data: [{ id: 'm' }] }
+        : { data: [{ model_name: 'm', model_info: { supports_vision: true } }] })))
+    })
+    const baseURL = 'https://gateway.example/v1'
+    const models = await discoverModels({ provider: 'openai', baseURL }, () => ({
+      baseURL, headers: undefined, modelDiscovery: 'litellm', resolveApiKey: () => Promise.resolve(undefined),
+    }))
+    expect(models.map(model => model.id)).toEqual(['m'])
+    expect(models[0]?.inputModalities).toEqual(['text', 'image'])
+    expect(calls).toHaveLength(2)
+  })
+
+  it('reports malformed endpoint URLs as discovery failures', async () => {
+    await expect(discoverModels({ baseURL: 'invalid' }, () => ({
+      baseURL: 'https://gateway.example/v1', headers: undefined, modelDiscovery: 'litellm', resolveApiKey: () => Promise.resolve(undefined),
+    }))).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+  })
+
+  it('uses the opt-in from a configured provider', async () => {
+    const requests: string[] = []
+    vi.stubGlobal('fetch', (url: string) => {
+      requests.push(url)
+      return Promise.resolve(new Response(JSON.stringify(requests.length === 1
+        ? { data: [{ id: 'm' }] }
+        : { data: [{ model_name: 'm', model_info: { supports_vision: true } }] })))
+    })
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, { providers: { gateway: {
+      baseURL: 'https://gateway.example/v1', api: 'openai-completions', modelDiscovery: 'litellm', models: [{ id: 'm' }],
+    } } })
+    await expect(ctx.llm.discoverModels('llm-pi-ai', { provider: 'gateway', baseURL: 'https://gateway.example/v1' }))
+      .resolves.toEqual([{ id: 'm', name: 'm', nameIsFallback: true, inputModalities: ['text', 'image'] }])
+    expect(requests).toHaveLength(2)
+  })
+
+  it('joins only listed model IDs and preserves uncertainty across deployments', async () => {
+    const calls: { url: string; init: RequestInit | undefined }[] = []
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      const body = calls.length === 1
+        ? { data: [{ id: 'visible' }, { id: 'mixed' }] }
+        : { data: [
+          { model_name: 'visible', model_info: { display_name: 'Vision', max_input_tokens: 64000, max_output_tokens: 8000, supports_vision: true } },
+          { model_name: 'mixed', model_info: { supports_vision: true } },
+          { model_name: 'mixed', model_info: { supports_vision: false } },
+          { model_name: 'hidden', model_info: { supports_vision: true } },
+        ] }
+      return Promise.resolve(new Response(JSON.stringify(body)))
+    })
+    const profile = () => ({ baseURL: 'https://gateway.example/v1', headers: undefined, modelDiscovery: 'litellm' as const, resolveApiKey: () => Promise.resolve('fixture') })
+    const result = await discoverModels({ baseURL: 'https://gateway.example/v1' }, profile)
+    expect(result).toEqual([
+      { id: 'visible', name: 'Vision', nameIsFallback: false, contextWindow: 64000, maxTokens: 8000, inputModalities: ['text', 'image'] },
+      { id: 'mixed', name: 'mixed', nameIsFallback: true },
+    ])
+    expect(calls.map(call => call.url)).toEqual(['https://gateway.example/v1/models', 'https://gateway.example/model/info'])
+    expect(calls.every(call => call.init?.redirect === 'error')).toBe(true)
+    expect(calls.map(call => new Headers(call.init?.headers).get('authorization'))).toEqual(['Bearer fixture', 'Bearer fixture'])
+  })
+
+  it('refuses redirects before forwarding credentials', async () => {
+    const target = await listingServer({ body: '{"data":[]}' })
+    const redirect = createServer((_request, response) => {
+      response.writeHead(302, { location: `${target.url}/models` })
+      response.end()
+    })
+    servers.push(redirect)
+    await new Promise<void>(resolve => redirect.listen(0, '127.0.0.1', resolve))
+    const address = redirect.address()
+    if (address === null || typeof address === 'string') throw new Error('no port')
+    const baseURL = `http://127.0.0.1:${address.port}/v1`
+    await expect(discoverModels({ baseURL }, () => ({
+      baseURL, headers: { 'x-fixture': 'secret' }, modelDiscovery: 'litellm', resolveApiKey: () => Promise.resolve('fixture'),
+    }))).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+    expect(target.paths).toEqual([])
+  })
+
+  it('reports an unavailable metadata endpoint', async () => {
+    vi.stubGlobal('fetch', (url: string) => Promise.resolve(url.endsWith('/models')
+      ? new Response('{"data":[{"id":"m"}]}')
+      : new Response('', { status: 403 })))
+    const baseURL = 'https://gateway.example/v1'
+    await expect(discoverModels({ baseURL }, () => ({
+      baseURL, headers: undefined, modelDiscovery: 'litellm', resolveApiKey: () => Promise.resolve(undefined),
+    }))).rejects.toThrow(/check the API key and its access to model info/)
+  })
+
+  it('handles incomplete and conflicting deployment metadata conservatively', async () => {
+    let calls = 0
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(JSON.stringify(++calls === 1
+      ? { data: [{ id: 'm' }, { id: 'unknown' }, { id: 'text' }] }
+      : { data: [null, 1, { model_name: 'm', model_info: { supports_vision: true } },
+        { model_name: 'm', model_info: null }, { model_name: 'text', model_info: { supports_vision: false } }] }))))
+    const baseURL = 'https://gateway.example/v1'
+    const models = await discoverModels({ baseURL }, () => ({
+      baseURL, headers: undefined, modelDiscovery: 'litellm', resolveApiKey: () => Promise.resolve(undefined),
+    }))
+    expect(models.map(model => model.inputModalities)).toEqual([undefined, undefined, ['text']])
+  })
+
+  it('rejects malformed or unavailable LiteLLM metadata', async () => {
+    const baseURL = 'https://gateway.example/v1'
+    const profile = () => ({ baseURL, headers: undefined, modelDiscovery: 'litellm' as const, resolveApiKey: () => Promise.resolve(undefined) })
+    for (const info of [new Response('{}'), new Response('bad json'), new Response('', { status: 500 })]) {
+      let calls = 0
+      vi.stubGlobal('fetch', () => Promise.resolve(++calls === 1 ? new Response('{"data":[{"id":"m"}]}') : info))
+      await expect(discoverModels({ baseURL }, profile)).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+    }
+    let oversizeCalls = 0
+    vi.stubGlobal('fetch', () => Promise.resolve(++oversizeCalls === 1
+      ? new Response('{"data":[]}')
+      : new Response('', { headers: { 'content-length': String(4 * 1024 * 1024 + 1) } })))
+    await expect(discoverModels({ baseURL }, profile)).rejects.toThrow(/more than 4194304 bytes/)
+    let calls = 0
+    vi.stubGlobal('fetch', () => {
+      if (++calls === 1) return Promise.resolve(new Response('{"data":[]}'))
+      return Promise.reject(new Error('offline'))
+    })
+    await expect(discoverModels({ baseURL }, profile)).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+    await expect(discoverModels({ baseURL, api: 'anthropic-messages' }, profile)).rejects.toMatchObject({ code: 'DISCOVERY_UNSUPPORTED' })
+  })
+
+  it('reports cancellation during the LiteLLM request and body read', async () => {
+    const baseURL = 'https://gateway.example/v1'
+    const profile = () => ({ baseURL, headers: undefined, modelDiscovery: 'litellm' as const, resolveApiKey: () => Promise.resolve(undefined) })
+    for (const duringBody of [false, true]) {
+      const controller = new AbortController()
+      let calls = 0
+      vi.stubGlobal('fetch', () => {
+        if (++calls === 1) return Promise.resolve(new Response('{"data":[]}'))
+        controller.abort('cancelled')
+        if (!duringBody) return Promise.reject(new Error('cancelled'))
+        return Promise.resolve(new Response(new ReadableStream({ start(stream) { stream.error(new Error('cancelled')) } })))
+      })
+      await expect(discoverModels({ baseURL, signal: controller.signal }, profile)).rejects.toMatchObject({ code: 'ABORTED' })
+    }
+  })
+
+  it('does not send stored credentials to a changed ordinary endpoint', async () => {
+    const calls: RequestInit[] = []
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+      calls.push(init)
+      return Promise.resolve(new Response('{"data":[]}'))
+    })
+    const resolveApiKey = vi.fn(() => Promise.resolve('fixture'))
+    await discoverModels({ baseURL: 'https://other.example/v1' }, () => ({
+      baseURL: 'https://gateway.example/v1', headers: { authorization: 'fixture' }, modelDiscovery: undefined, resolveApiKey,
+    }))
+    expect(resolveApiKey).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+    expect(new Headers(calls[0]?.headers).has('authorization')).toBe(false)
+  })
+
+  it('never sends stored credentials to another origin', async () => {
+    const calls: RequestInit[] = []
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+      calls.push(init)
+      return Promise.resolve(new Response('{"data":[]}'))
+    })
+    const resolveApiKey = vi.fn(() => Promise.resolve('fixture'))
+    await expect(discoverModels({ baseURL: 'https://other.example/v1' }, () => ({
+      baseURL: 'https://gateway.example/v1', headers: { authorization: 'fixture' }, modelDiscovery: 'litellm', resolveApiKey,
+    }))).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+    expect(resolveApiKey).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(0)
   })
 })

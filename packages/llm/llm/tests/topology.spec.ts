@@ -258,7 +258,7 @@ describe('model discovery registry', () => {
         { id: 'keep', name: 'Keep', contextWindow: 1024, maxTokens: 256 },
         { id: '' },
         { id: 'keep' },
-        { id: 'bare' },
+        { id: 'bare', name: 'bare', nameIsFallback: true },
       ])
       .mockRejectedValueOnce(new Error('endpoint offline'))
       .mockRejectedValueOnce('provider refused')
@@ -271,7 +271,7 @@ describe('model discovery registry', () => {
       signal,
     )).resolves.toEqual([
       { id: 'keep', name: 'Keep', contextWindow: 1024, maxTokens: 256 },
-      { id: 'bare' },
+      { id: 'bare', name: 'bare', nameIsFallback: true },
     ])
     expect(discover).toHaveBeenNthCalledWith(
       1,

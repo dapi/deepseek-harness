@@ -2,11 +2,9 @@
  * Answering "which models can this provider serve?" for the configuration
  * surface's "fetch available models" action.
  *
- * A route the installed pi-ai catalog ships is answered **from that catalog**,
- * with no network call at all: pi-ai's registry is the authoritative list for
- * its own providers, and it carries the capacities a listing endpoint would
- * not disclose. Only a route the catalog does not describe — a gateway, a
- * self-hosted server — is interrogated over the wire.
+ * An installed pi-ai catalog normally answers without a network call. An
+ * explicit LiteLLM profile with a supplied endpoint queries the gateway instead;
+ * routes without an installed catalog are also queried over the wire.
  *
  * Neither path is a catalog refresh. Nothing here is stored: the request
  * carries a draft the user is still editing, and the reply is candidate
@@ -214,7 +212,8 @@ function readListing(body: unknown): LlmDiscoveredModel[] {
     const entry = raw as ListingEntry | null
     const id = label(key, entry?.id)
     if (id === undefined) continue
-    const name = label(entry?.name, entry?.display_name, entry?.displayName) ?? id
+    const disclosedName = label(entry?.name, entry?.display_name, entry?.displayName)
+    const name = disclosedName ?? id
     const contextWindow = capacity(
       entry?.contextWindow,
       entry?.context_window,
@@ -233,6 +232,7 @@ function readListing(body: unknown): LlmDiscoveredModel[] {
     models.push({
       id,
       name,
+      ...disclosedName === undefined ? { nameIsFallback: true } : {},
       ...contextWindow === undefined ? {} : { contextWindow },
       ...maxTokens === undefined ? {} : { maxTokens },
     })
@@ -273,14 +273,52 @@ function readGeminiListing(body: unknown): LlmDiscoveredModel[] {
     if (id === undefined || id.length === 0) continue
     const contextWindow = capacity(entry?.inputTokenLimit)
     const maxTokens = capacity(entry?.outputTokenLimit)
+    const disclosedName = label(entry?.displayName)
     models.push({
       id,
-      name: label(entry?.displayName) ?? id,
+      name: disclosedName ?? id,
+      ...disclosedName === undefined ? { nameIsFallback: true } : {},
       ...contextWindow === undefined ? {} : { contextWindow },
       ...maxTokens === undefined ? {} : { maxTokens },
     })
   }
   return models
+}
+
+/** Join LiteLLM deployment facts only to ids advertised by the user's model list. */
+function enrichLiteLlm(models: LlmDiscoveredModel[], body: unknown): LlmDiscoveredModel[] {
+  const data = (body as { data?: unknown } | null)?.data
+  if (!Array.isArray(data)) throw new LlmError('LiteLLM model info has no data array', 'DISCOVERY_FAILED')
+  const allowed = new Set(models.map(model => model.id))
+  const groups = new Map<string, Record<string, unknown>[]>()
+  for (const raw of data as unknown[]) {
+    if (raw === null || typeof raw !== 'object') continue
+    const row = raw as { model_name?: unknown; model_info?: unknown }
+    if (typeof row.model_name !== 'string' || !allowed.has(row.model_name)) continue
+    const group = groups.get(row.model_name) ?? []
+    const info = row.model_info
+    group.push(info !== null && typeof info === 'object' && !Array.isArray(info) ? info as Record<string, unknown> : {})
+    groups.set(row.model_name, group)
+  }
+  return models.map((model) => {
+    const group = groups.get(model.id)
+    if (group === undefined) return model
+    const common = (field: string): unknown => {
+      const first = group[0]?.[field]
+      return first !== undefined && group.every(info => info[field] === first) ? first : undefined
+    }
+    const name = label(common('display_name'))
+    const contextWindow = capacity(common('max_input_tokens'))
+    const maxTokens = capacity(common('max_output_tokens'))
+    const vision = common('supports_vision')
+    return {
+      ...model,
+      ...name === undefined ? {} : { name, nameIsFallback: false },
+      ...contextWindow === undefined ? {} : { contextWindow },
+      ...maxTokens === undefined ? {} : { maxTokens },
+      ...typeof vision !== 'boolean' ? {} : { inputModalities: vision ? ['text', 'image'] : ['text'] },
+    }
+  })
 }
 
 /**
@@ -306,6 +344,10 @@ function usableProbeKey(raw: string): string {
 export interface StoredModelDiscoveryProfile {
   /** Deployment headers configured on the named route. */
   readonly headers: Readonly<Record<string, string>> | undefined
+  /** Configured endpoint used to scope credentials. */
+  readonly baseURL: string | undefined
+  /** Explicit metadata discovery mode. */
+  readonly modelDiscovery: 'litellm' | undefined
   /** Resolve the named route's credential only when the draft carries none. */
   readonly resolveApiKey: () => Promise<string | undefined>
 }
@@ -324,9 +366,21 @@ export async function discoverModels(
   request: LlmModelDiscoveryOperation,
   storedProfile?: () => StoredModelDiscoveryProfile | undefined,
 ): Promise<readonly LlmDiscoveredModel[]> {
-  // A catalog route already has its answer, and a better one: the installed
-  // entries carry context windows and output caps no listing endpoint reports.
-  if (request.provider !== undefined) {
+  const profile = storedProfile?.()
+  let sameOrigin = false
+  if (request.baseURL !== undefined && profile?.baseURL !== undefined) {
+    try {
+      sameOrigin = new URL(profile.baseURL).origin === new URL(request.baseURL).origin
+    } catch (error: unknown) {
+      throw new LlmError('model discovery requires a valid endpoint URL', 'DISCOVERY_FAILED', { cause: error })
+    }
+  }
+  if (request.baseURL !== undefined && profile?.modelDiscovery === 'litellm' && !sameOrigin) {
+    throw new LlmError('save the LiteLLM endpoint before fetching models from its new origin', 'DISCOVERY_FAILED')
+  }
+  // An explicit gateway endpoint overrides the installed catalog when the
+  // configured profile opts into LiteLLM metadata.
+  if (request.provider !== undefined && !(sameOrigin && profile?.modelDiscovery === 'litellm')) {
     const installed = catalogModels(request.provider)
     if (installed.size > 0) {
       return [...installed.values()].map(model => ({
@@ -364,7 +418,10 @@ export async function discoverModels(
   // and its credential resolver remains lazy so a typed key cannot fail over a
   // stored credential it supersedes. A route may still authenticate through a
   // deployment-owned Authorization header when neither key exists.
-  const stored = storedProfile?.()
+  const stored = sameOrigin ? profile : undefined
+  if (stored?.modelDiscovery === 'litellm' && api !== 'openai-completions' && api !== 'openai-responses') {
+    throw new LlmError('LiteLLM discovery requires an OpenAI-compatible protocol', 'DISCOVERY_UNSUPPORTED')
+  }
   const supplied = request.apiKey ?? await stored?.resolveApiKey()
   const apiKey = supplied === undefined ? undefined : usableProbeKey(supplied)
   let response: Response
@@ -382,6 +439,7 @@ export async function discoverModels(
     for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value)
     response = await fetch(url, {
       method: 'GET',
+      redirect: 'error',
       headers,
       ...request.signal === undefined ? {} : { signal: request.signal },
     })
@@ -415,5 +473,37 @@ export async function discoverModels(
   } catch (error: unknown) {
     throw new LlmError(`${url} did not answer with JSON`, 'DISCOVERY_FAILED', { cause: error })
   }
-  return api === 'google-generative-ai' ? readGeminiListing(body) : readListing(body)
+  const models = api === 'google-generative-ai' ? readGeminiListing(body) : readListing(body)
+  if (stored?.modelDiscovery !== 'litellm') return models
+  const root = request.baseURL.replace(/\/+$/, '').replace(/\/v1$/, '')
+  const infoUrl = `${root}/model/info`
+  let infoResponse: Response
+  try {
+    const headers = new Headers(stored.headers === undefined ? undefined : Object.entries(stored.headers))
+    headers.set('accept', 'application/json')
+    if (apiKey !== undefined) headers.set('authorization', `Bearer ${apiKey}`)
+    for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value)
+    infoResponse = await fetch(infoUrl, {
+      method: 'GET', redirect: 'error', headers,
+      ...request.signal === undefined ? {} : { signal: request.signal },
+    })
+  } catch (error: unknown) {
+    if (request.signal?.aborted) throw new LlmError('model discovery aborted by caller', 'ABORTED', { cause: error })
+    throw new LlmError(`could not reach ${infoUrl}`, 'DISCOVERY_FAILED', { cause: error })
+  }
+  if (!infoResponse.ok) {
+    throw new LlmError(
+      `${infoUrl} answered ${infoResponse.status}${infoResponse.status === 401 || infoResponse.status === 403 ? '; check the API key and its access to model info' : ''}`,
+      'DISCOVERY_FAILED',
+    )
+  }
+  let info: unknown
+  try {
+    info = JSON.parse(await readBounded(infoResponse, infoUrl))
+  } catch (error: unknown) {
+    if (request.signal?.aborted) throw new LlmError('model discovery aborted by caller', 'ABORTED', { cause: error })
+    if (error instanceof LlmError) throw error
+    throw new LlmError(`${infoUrl} did not answer with JSON`, 'DISCOVERY_FAILED', { cause: error })
+  }
+  return enrichLiteLlm(models, info)
 }

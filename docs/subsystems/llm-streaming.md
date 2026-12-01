@@ -766,10 +766,10 @@ A provider a surface is still drafting has no route and no catalog, so interroga
  */
 interface LlmModelDiscoveryRequest {
   /**
-   * Route the draft is editing, when it edits an existing one. A route whose
-   * adapter already knows its models answers from that knowledge instead of
-   * asking the endpoint — the adapter's own registry is the better answer, and
-   * it costs no network call.
+   * Route the draft is editing, when it edits an existing one. The adapter
+   * may answer from its catalog or query the configured endpoint, depending
+   * on its own discovery configuration and the endpoint in the draft.
+   * A new route need not supply a provider.
    */
   provider?: string
   /**
@@ -793,8 +793,10 @@ interface LlmModelDiscoveryRequest {
 interface LlmDiscoveredModel {
   /** Model id the endpoint accepts. */
   id: string
-  /** Human-readable name when the endpoint supplies one. */
+  /** Human-readable name, or an id fallback marked by `nameIsFallback`. */
   name?: string
+  /** Whether the name was synthesized from the id rather than disclosed by the provider. */
+  nameIsFallback?: boolean
   /** Maximum combined request and response context, when disclosed. */
   contextWindow?: number
   /** Maximum output tokens, when disclosed. */
