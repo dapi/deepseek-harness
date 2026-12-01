@@ -104,3 +104,39 @@ it('restores inherited image input after a failed catalog read is retried manual
   expect(discover).toHaveBeenCalledTimes(2)
   expect(onChange).not.toHaveBeenCalled()
 })
+
+it('refreshes only disclosed metadata when explicitly selected', async () => {
+  const onChange = vi.fn()
+  render(<ModelListEditor
+    models={[{ id: 'm', name: 'Custom', contextWindow: 123, maxTokens: 456, reasoningEfforts: false }]}
+    onChange={onChange} probe={{ settingsNs: 'llm-pi-ai', baseURL: 'https://gateway.example/v1' }}
+    disabled={false} attempt={0} t={key => en[key]} onBusyChange={() => {}}
+    operations={operations(() => Promise.resolve({
+      kind: 'found', models: [{ id: 'm', name: 'Updated', inputModalities: ['text', 'image'] }],
+    }))}
+  />)
+  fireEvent.click(screen.getByRole('button', { name: en.fetchModels }))
+  const picker = await screen.findByRole('dialog', { name: en.fetchTitle })
+  fireEvent.click(within(picker).getByRole('checkbox', { name: en.fetchRefreshMetadata }))
+  fireEvent.click(within(picker).getByRole('button', { name: en.fetchAdopt }))
+  expect(onChange).toHaveBeenCalledWith([{
+    id: 'm', name: 'Updated', contextWindow: 123, maxTokens: 456, reasoningEfforts: false, input: ['text', 'image'],
+  }])
+})
+
+it('keeps an existing name when discovery only supplies an id fallback', async () => {
+  const onChange = vi.fn()
+  render(<ModelListEditor
+    models={[{ id: 'm', name: 'Custom' }]} onChange={onChange}
+    probe={{ settingsNs: 'llm-pi-ai', baseURL: 'https://gateway.example/v1' }}
+    disabled={false} attempt={0} t={key => en[key]} onBusyChange={() => {}}
+    operations={operations(() => Promise.resolve({
+      kind: 'found', models: [{ id: 'm', name: 'm', nameIsFallback: true, inputModalities: ['text', 'image'] }],
+    }))}
+  />)
+  fireEvent.click(screen.getByRole('button', { name: en.fetchModels }))
+  const picker = await screen.findByRole('dialog', { name: en.fetchTitle })
+  fireEvent.click(within(picker).getByRole('checkbox', { name: en.fetchRefreshMetadata }))
+  fireEvent.click(within(picker).getByRole('button', { name: en.fetchAdopt }))
+  expect(onChange).toHaveBeenCalledWith([{ id: 'm', name: 'Custom', input: ['text', 'image'] }])
+})

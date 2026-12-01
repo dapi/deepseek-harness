@@ -116,6 +116,8 @@ export interface PiAiProviderProfile {
   api?: string
   /** Endpoint for this route's models; defaults to the installed catalog's endpoint. */
   baseURL?: string
+  /** Opt in to LiteLLM metadata during model discovery. */
+  modelDiscovery?: 'litellm'
   /**
    * This route's model catalog. Omission serves the installed catalog for the
    * route unchanged; an explicit list replaces it, each entry defaulting its
@@ -375,6 +377,7 @@ const profile = z.object({
   displayName: z.string(),
   api: z.union(supportedProtocols()),
   baseURL: z.string(),
+  modelDiscovery: z.const('litellm'),
   models: z.array(modelProfile),
   modelOverrides: z.dict(modelOverride),
   compat: compatProfile,
@@ -507,6 +510,10 @@ export function resolveProfiles(
     }
     if (source.displayName !== undefined && source.displayName.length === 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" has an empty displayName`)
+    }
+    if (source.modelDiscovery === 'litellm'
+      && (source.baseURL === undefined || (source.api !== 'openai-completions' && source.api !== 'openai-responses'))) {
+      throw new Error(`llm-pi-ai: provider "${provider}" LiteLLM discovery requires baseURL and an OpenAI-compatible api`)
     }
     assertValidHeaders(provider, source.headers)
     const streamIdleTimeoutMs = source.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
